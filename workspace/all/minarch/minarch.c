@@ -123,7 +123,7 @@ static struct Core {
 	void *(*get_memory_data)(unsigned id);
 	size_t (*get_memory_size)(unsigned id);
 	
-	// retro_audio_buffer_status_callback_t audio_buffer_status;
+	retro_audio_buffer_status_callback_t audio_buffer_status; // set by cores that can skip frames (their Frameskip option)
 } core;
 
 ///////////////////////////////////////
@@ -2101,6 +2101,10 @@ static int Rewind_step(void) { // back one kept state; 0 when there's nothing to
 	return core.unserialize(rw.cur, rw.state_size);
 }
 static void runFrame(void) { // core.run(), with rewind around it
+	if (core.audio_buffer_status) {
+		int percent = SND_bufferPercent();
+		core.audio_buffer_status(!fast_forward, percent, percent<25); // (fast forward drops sound anyway)
+	}
 	if (rewind_reset_pending) {
 		rewind_reset_pending = 0;
 		rw.count = rw.first = 0; rw.head = 0; rw.have_cur = 0; rw.frame = 0;
@@ -2665,34 +2669,16 @@ static bool environment_callback(unsigned cmd, void *data) { // copied from pico
 		break;
 	}
 	// TODO: RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION 59
-	// TODO: used by mgba, (but only during frameskip?)
-	// case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK: { /* 62 */
-	// 	LOG_info("RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK\n");
-	// 	const struct retro_audio_buffer_status_callback *cb = (const struct retro_audio_buffer_status_callback *)data;
-	// 	if (cb) {
-	// 		LOG_info("has audo_buffer_status callback\n");
-	// 		core.audio_buffer_status = cb->callback;
-	// 	} else {
-	// 		LOG_info("no audo_buffer_status callback\n");
-	// 		core.audio_buffer_status = NULL;
-	// 	}
-	// 	break;
-	// }
-	// TODO: used by mgba, (but only during frameskip?)
-	// case RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY: { /* 63 */
-	// 	LOG_info("RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY\n");
-	//
-	// 	const unsigned *latency_ms = (const unsigned *)data;
-	// 	if (latency_ms) {
-	// 		unsigned frames = *latency_ms * core.fps / 1000;
-	// 		if (frames < 30)
-	// 			// audio_buffer_size_override = frames;
-	// 			LOG_info("audio_buffer_size_override = %i (unused?)\n", frames);
-	// 		else
-	// 			LOG_info("Audio buffer change out of range (%d), ignored\n", frames);
-	// 	}
-	// 	break;
-	// }
+	case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK: { /* 62 */
+		// how full the sound buffer is, before each frame: with its Frameskip option on, a core (mGBA and the arcade
+		// cores, for example) skips drawing a frame when the sound is about to run dry, instead of crackling
+		const struct retro_audio_buffer_status_callback *cb = (const struct retro_audio_buffer_status_callback *)data;
+		core.audio_buffer_status = cb ? cb->callback : NULL;
+		break;
+	}
+	case RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY: { /* 63 */
+		break; // (accepted: the buffer here is already a few frames long)
+	}
 
 	// TODO: RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE 64
 	case RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE: { /* 65 */
@@ -3630,7 +3616,8 @@ void Core_init(void) {
 	core.init();
 	core.initialized = 1;
 }
-void Core_load(void) {
+static int game_loaded = 0; // the core took the game (Core_load)
+int Core_load(void) { // 0 when the core turns the game down
 	LOG_info("Core_load\n");
 	struct retro_game_info game_info;
 	game_info.path = game.tmp_path[0]?game.tmp_path:game.path;
@@ -3638,7 +3625,11 @@ void Core_load(void) {
 	game_info.size = game.size;
 	LOG_info("game path: %s (%i)\n", game_info.path, game.size);
 	
-	core.load_game(&game_info);
+	if (!core.load_game(&game_info)) {
+		LOG_info("the core couldn't load the game\n");
+		return 0;
+	}
+	game_loaded = 1;
 	
 	SRAM_read();
 	RTC_read();
@@ -3662,19 +3653,23 @@ void Core_load(void) {
 			config.frontend.options[FE_OPT_THREAD].lock = 1; // hidden
 		}
 	}
+	return 1;
 }
 void Core_reset(void) {
 	core.reset();
 }
 void Core_unload(void) {
 	BGM_quit(); // before the audio it mixes into goes
-	SND_quit();
+	SND_leave(); // (closed when minarch ends, without the wait)
 }
 void Core_quit(void) {
 	if (core.initialized) {
-		SRAM_write();
-		RTC_write();
-		core.unload_game();
+		if (game_loaded) { // (never over a save with nothing, when the game didn't load)
+			SRAM_write();
+			RTC_write();
+			core.unload_game();
+			game_loaded = 0;
+		}
 		HW_quit(); // a GPU core's context goes after its game (its context_destroy) and before the core
 		core.deinit();
 		core.initialized = 0;
@@ -5284,7 +5279,24 @@ static void Menu_blitPill(uint32_t color, SDL_Surface* dst, SDL_Rect* rect) {
 }
 
 #define MENU_MESSAGE_FADE_MS 150
+// the game's picture behind the menu, darkened once (as menu.overlay would have it, black at 0xB8) instead of the
+// overlay blended over all of it in software at every redraw
+#define MENU_DIM_KEEP 71 // 255 - 0xB8
+static void Menu_dim(SDL_Surface* s) {
+	if (s->format->BytesPerPixel!=2) { SDL_BlitSurface(menu.overlay, NULL, s, NULL); return; }
+	for (int y=0; y<s->h; y++) {
+		uint16_t* p = (uint16_t*)((uint8_t*)s->pixels + y * s->pitch);
+		for (int x=0; x<s->w; x++) {
+			uint32_t c = p[x];
+			uint32_t r = ((c>>11) * MENU_DIM_KEEP) >> 8;
+			uint32_t g = (((c>>5)&63) * MENU_DIM_KEEP) >> 8;
+			uint32_t b = ((c&31) * MENU_DIM_KEEP) >> 8;
+			p[x] = (uint16_t)((r<<11) | (g<<5) | b);
+		}
+	}
+}
 static void Menu_loop(void) {
+	uint32_t opened_at = SDL_GetTicks();
 	GFX_clearSettingOverGame(); // the menu draws its own
 	HW_syncFrame(); // (it opens on the game's picture)
 	char* menu_message = NULL; // a short confirmation over the menu, eg. after pinning to the game switcher
@@ -5295,12 +5307,16 @@ static void Menu_loop(void) {
 	
 	SDL_Surface* backing = SDL_CreateRGBSurface(SDL_SWSURFACE,DEVICE_WIDTH,DEVICE_HEIGHT,FIXED_DEPTH,RGBA_MASK_565); 
 	menu.shot = GFX_captureScreen(); // before anything resizes the screen (and the game's texture with it)
+	uint32_t captured_at = SDL_GetTicks();
 	if (menu.shot && menu.shot->w==backing->w && menu.shot->h==backing->h) SDL_BlitSurface(menu.shot, NULL, backing, NULL);
 	else {
 		if (menu.shot) SDL_FreeSurface(menu.shot);
 		menu.shot = NULL;
 		Menu_scale(menu.bitmap, backing);
 	}
+	Menu_dim(backing);
+	uint32_t dimmed_at = SDL_GetTicks();
+	int first_frame = 1;
 	
 	int restore_w = screen->w;
 	int restore_h = screen->h;
@@ -5313,7 +5329,6 @@ static void Menu_loop(void) {
 	BGM_start(); // the menu music, on its own low priority thread (fades in, or picks up where it was)
 	PWR_warn(0);
 	if (!HAS_POWER_BUTTON) PWR_enableSleep();
-	PWR_setCPUSpeedAsync(CPU_SPEED_POWERSAVE); // without waiting for it, and quick enough for the menu to feel snappy
 	GFX_setVsync(VSYNC_STRICT);
 	GFX_setEffect(EFFECT_NONE);
 	
@@ -5357,6 +5372,7 @@ static void Menu_loop(void) {
 	
 	SDL_Surface* preview = SDL_CreateRGBSurface(SDL_SWSURFACE,DEVICE_WIDTH/2,DEVICE_HEIGHT/2,FIXED_DEPTH,RGBA_MASK_565);
 	preview_path[0] = '\0';
+	uint32_t setup_at = SDL_GetTicks();
 	
 	while (show_menu) {
 		GFX_startFrame();
@@ -5490,6 +5506,7 @@ static void Menu_loop(void) {
 							menu.shot = NULL;
 							SDL_FillRect(backing, NULL, 0);
 							Menu_scale(menu.bitmap, backing);
+							Menu_dim(backing);
 						}
 						if (screen_scaling!=old_scaling) {
 							if (menu.shot) SDL_FreeSurface(menu.shot);
@@ -5503,6 +5520,7 @@ static void Menu_loop(void) {
 						
 							SDL_FillRect(backing, NULL, 0);
 							Menu_scale(menu.bitmap, backing);
+							Menu_dim(backing);
 						}
 						dirty = 1;
 					}
@@ -5522,8 +5540,7 @@ static void Menu_loop(void) {
 		if (dirty) {
 			GFX_clear(screen);
 			
-			SDL_BlitSurface(backing, NULL, screen, NULL);
-			SDL_BlitSurface(menu.overlay, NULL, screen, NULL);
+			SDL_BlitSurface(backing, NULL, screen, NULL); // (already darkened)
 
 			int ox, oy;
 			int ow = GFX_blitHardwareGroup(screen, show_setting);
@@ -5712,11 +5729,16 @@ static void Menu_loop(void) {
 	
 			GFX_flip(screen);
 			dirty = 0;
+			if (first_frame) {
+				first_frame = 0;
+				// slowed down only once the menu's showing: its first frame, and the saves starting behind it, at full speed
+				PWR_setCPUSpeedAsync(CPU_SPEED_POWERSAVE); // (without waiting for it)
+				LOG_info("menu: open in %u ms (capture %u, backdrop %u, setup %u, first frame %u)\n", SDL_GetTicks()-opened_at, captured_at-opened_at, dimmed_at-captured_at, setup_at-dimmed_at, SDL_GetTicks()-setup_at);
+			}
 		}
 		else if (title_scrolls) { // just its strip: the rest of the menu, and any preview, stay as drawn
 			SDL_Rect strip = { SCALE1(PADDING), SCALE1(PADDING), title_width, SCALE1(PILL_SIZE) };
 			SDL_BlitSurface(backing, &strip, screen, &(SDL_Rect){ strip.x, strip.y });
-			SDL_BlitSurface(menu.overlay, &strip, screen, &(SDL_Rect){ strip.x, strip.y });
 			GFX_blitTitle(screen, rom_name, title_width);
 			GFX_flip(screen);
 		}
@@ -5731,6 +5753,7 @@ static void Menu_loop(void) {
 	
 	PAD_reset();
 
+	uint32_t closing_at = SDL_GetTicks();
 	GFX_clearAll();
 	PWR_warn(1);
 	
@@ -5741,6 +5764,7 @@ static void Menu_loop(void) {
 		GFX_setEffect(screen_effect);
 		GFX_clear(screen);
 		video_refresh_callback(renderer.src, renderer.true_w, renderer.true_h, renderer.src_p);
+		LOG_info("menu: game back on screen in %u ms\n", SDL_GetTicks()-closing_at);
 		
 		setOverclock(overclock); // restore overclock value
 		if (rumble_strength) VIB_setStrength(rumble_strength);
@@ -5881,6 +5905,27 @@ static void* coreThread(void *arg) {
 	pthread_exit(NULL);
 }
 
+// before the menu exists: the message, until A or B (or a few seconds)
+static void cantOpen(void) {
+	char* message = "This game couldn't be opened.\n\nThe file may be damaged, or not\na game this system runs.";
+	char* pairs[] = {"A","OKAY", NULL};
+	uint32_t until = SDL_GetTicks() + 6000;
+	int dirty = 1;
+	while (SDL_GetTicks()<until) {
+		GFX_startFrame();
+		PAD_poll();
+		if (PAD_justPressed(BTN_A) || PAD_justPressed(BTN_B)) break;
+		if (dirty) {
+			GFX_clear(screen);
+			GFX_blitMessage(font.medium, message, screen, &(SDL_Rect){0,SCALE1(PADDING),screen->w,screen->h-SCALE1(PILL_SIZE+PADDING)});
+			GFX_blitButtonGroup(pairs, 0, screen, 1);
+			GFX_flip(screen);
+			dirty = 0;
+		}
+		else GFX_sync();
+	}
+}
+
 int main(int argc , char* argv[]) {
 	uint32_t quit_at = 0, ra_done = 0; // how long quitting takes, logged (up here since a failed start jumps past)
 	LOG_info("MinArch\n");
@@ -5945,7 +5990,11 @@ int main(int argc , char* argv[]) {
 	// ah, because it's defined before options_menu...
 	options_menu.items[1].desc = (char*)core.version;
 	
-	Core_load();
+	if (!Core_load()) { // a damaged file, or one this core can't run: say so, instead of a blank screen
+		Config_free();
+		cantOpen();
+		goto finish;
+	}
 	BOOT_stamp("  core started and game loaded");
 	RA_init((char*)core.tag, game.tmp_path[0] ? game.tmp_path : game.path, game.data, game.size, memory_map.num_descriptors ? &memory_map : NULL, getCoreMemory);
 	Input_init(NULL);
@@ -6082,13 +6131,13 @@ int main(int argc , char* argv[]) {
 	
 finish:
 
+	BGM_stop(); // the music fades out while the game saves and the core shuts down
 	Game_close();
-	uint32_t unload_at = SDL_GetTicks();
-	Core_unload();
-	
 	uint32_t core_at = SDL_GetTicks();
 	Core_quit();
-	if (quit_at) LOG_info("quit: achievements %ums, menu %ums, audio %ums, core and save %ums\n", ra_done-quit_at, unload_at-ra_done, core_at-unload_at, SDL_GetTicks()-core_at);
+	uint32_t unload_at = SDL_GetTicks();
+	Core_unload();
+	if (quit_at) LOG_info("quit: achievements %ums, menu %ums, core and save %ums, audio %ums\n", ra_done-quit_at, core_at-ra_done, unload_at-core_at, SDL_GetTicks()-unload_at);
 	Core_close();
 	
 	Config_quit();
@@ -6104,5 +6153,10 @@ finish:
 	
 	buffer_dealloc();
 	
+	if (SND_leftOpen()) { // done with everything else: the end of the process lets go of the sound device
+		fflush(stdout);
+		fflush(stderr);
+		_exit(EXIT_SUCCESS); // (exit()'s cleanup would run with SDL's audio thread still going)
+	}
 	return EXIT_SUCCESS;
 }

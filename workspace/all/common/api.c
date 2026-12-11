@@ -1836,6 +1836,11 @@ int SND_queuedFrames(void) {
 	int queued = (snd.frame_in - snd.frame_out + (int)snd.frame_count) % (int)snd.frame_count;
 	return queued * snd.frame_rate / snd.sample_rate_out;
 }
+int SND_bufferPercent(void) { // how full the sound buffer is, for cores that skip frames to keep it from running dry
+	if (!snd.initialized || snd.frame_count==0) return 0;
+	int queued = (snd.frame_in - snd.frame_out + (int)snd.frame_count) % (int)snd.frame_count;
+	return queued * 100 / (int)snd.frame_count;
+}
 int SND_takeUnderruns(void) {
 	int underruns = snd_underruns;
 	snd_underruns = 0;
@@ -1881,6 +1886,18 @@ void SND_init(double sample_rate, double frame_rate) { // plat_sound_init
 
 	LOG_info("sample rate: %i (req) %i (rec) [samples %i]\n", snd.sample_rate_in, snd.sample_rate_out, SAMPLES);
 	snd.initialized = 1;
+}
+static int snd_left_open = 0;
+// for a program about to end: the sound stops, but the device is left for the process's exit to let go of. Closing it
+// takes ~100 ms on the A30 (SDL waits on the driver), every time a game quits to the launcher
+void SND_leave(void) {
+	if (!snd.initialized) return;
+	SDL_PauseAudio(1);
+	snd.initialized = 0;
+	snd_left_open = 1;
+}
+int SND_leftOpen(void) {
+	return snd_left_open;
 }
 void SND_quit(void) { // plat_sound_finish
 	if (!snd.initialized) return;
@@ -2946,7 +2963,7 @@ static void PWR_exitSleep(void) {
 	}
 	SDL_PauseAudio(0);
 	// no sync(): nothing worth it was written while asleep, and it only held up getting back to the game
-	LOG_info("sleep: awake in %u ms (cpu, stick and amp %u ms, sound %u ms)\n", SDL_GetTicks() - started, power_ms, audio_ms);
+	LOG_info("sleep: awake in %u ms (cpu and stick %u ms, sound %u ms)\n", SDL_GetTicks() - started, power_ms, audio_ms);
 }
 
 #define DEEP_SLEEP_MS 60000 // asleep this long, wifi goes off too (back on when woken)

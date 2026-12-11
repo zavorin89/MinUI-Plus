@@ -35,6 +35,7 @@
 #define CHUNK_FRAMES 1024 // decoded per step
 #define FADE_IN_MS 1500
 #define FADE_OUT_MS 120
+#define QUIT_FADE_MS 50 // stopping for good (a game quitting to the launcher, which picks the song up again): quicker
 #define RESUME_FADE_IN_MS 300 // picking a song up where the last menu (a tool, the launcher) left it
 #define BGM_RESUME_PATH "/tmp/minui_music_at" // <frame>\n<song path>: where the last menu stopped, cleared at boot
 static int fade_in_ms = FADE_IN_MS;
@@ -427,7 +428,7 @@ static void BGM_mix(int16_t* stream, int frames) {
 	int count = MIN((uint32_t)frames, ready);
 	int level = bgm.level;
 	int up = bgm.gain / (bgm.rate * fade_in_ms / 1000) + 1; // the same time to fade in at any volume
-	int down = 65536 / (bgm.rate * FADE_OUT_MS / 1000) + 1;
+	int down = 65536 / (bgm.rate * (bgm.quit ? QUIT_FADE_MS : FADE_OUT_MS) / 1000) + 1;
 	uint32_t at = bgm.read;
 	for (int i=0; i<count; i++) {
 		if (level<target) level = MIN(target, level + up);
@@ -456,14 +457,18 @@ void BGM_start(void) {
 void BGM_pause(void) {
 	bgm.paused = 1;
 }
-void BGM_quit(void) {
+void BGM_stop(void) {
 	if (!bgm.running) return;
 	pthread_mutex_lock(&nap_lock);
 	bgm.quit = 1;
 	pthread_cond_signal(&nap_wake);
 	pthread_mutex_unlock(&nap_lock);
+}
+void BGM_quit(void) {
+	if (!bgm.running) return;
+	BGM_stop();
 	pthread_join(bgm.thread, NULL);
-	for (int waited=0; waited<FADE_OUT_MS+40 && bgm.level>0 && bgm.written!=bgm.read; waited+=10) SDL_Delay(10);
+	for (int waited=0; waited<QUIT_FADE_MS+40 && bgm.level>0 && bgm.written!=bgm.read; waited+=5) SDL_Delay(5);
 	SFX_setMusic(NULL);
 	bgm.running = 0;
 }

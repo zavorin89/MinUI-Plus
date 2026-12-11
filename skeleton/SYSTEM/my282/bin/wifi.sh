@@ -37,7 +37,7 @@ unbind_all() {
 	for I in "$DRIVER"/*:*; do
 		[ -e "$I" ] || continue
 		echo "${I##*/}" > "$USB_IF"
-		echo "${I##*/}" > "$DRIVER/unbind"
+		echo "${I##*/}" > "$DRIVER/unbind" 2>/dev/null # (gone already if it dropped off the bus meanwhile)
 	done
 }
 detach() {
@@ -303,7 +303,7 @@ time)
 	n=0
 	for SERVER in pool.ntp.org time.google.com time.cloudflare.com pool.ntp.org; do # (busybox ntpd sets it once and quits)
 		ntp_once "$SERVER" && break
-		n=$((n+1)); [ $n -ge 4 ] && { echo "sync failed" >> "$LOG"; exit 1; }
+		n=$((n+1)); [ $n -ge 4 ] && { echo "$(date +'%F %T') sync failed: no time server answered" >> "$LOG"; exit 1; }
 		sleep 3 # eg. DNS not answering yet, right after connecting
 	done
 	hwclock --utc -w

@@ -286,7 +286,8 @@ static struct VID_Context {
 	SDL_Rect border_native_window;
 	SDL_Rect border_fit; // the game rect the texture was fitted to, w 0 when it's the image as is
 	SDL_Surface* border_shown; // the fitted border as a surface (NULL: border_image as is), for PLAT_captureScreen
-	SDL_Surface* effect_image; // the grid/lines, as a surface with the texture's opacity
+	SDL_Surface* effect_image; // the grid/lines, as a surface with the texture's opacity (ARGB8888)
+	int effect_opacity;
 	// the last game frame as drawn, for PLAT_presentLastFrame and PLAT_captureScreen
 	int has_frame;
 	SDL_Texture* frame_texture;
@@ -461,7 +462,8 @@ void PLAT_quitVideo(void) {
 	SDL_DestroyWindow(vid.window);
 	
 	// system("cat /dev/zero > /dev/fb0 2>/dev/null");
-	SDL_Quit();
+	if (SND_leftOpen()) SDL_QuitSubSystem(SDL_INIT_VIDEO); // (SDL_Quit would close the sound, the slow way)
+	else SDL_Quit();
 }
 
 void PLAT_clearVideo(SDL_Surface* screen) {
@@ -656,9 +658,15 @@ static void updateEffect(void) {
 		vid.effect = SDL_CreateTextureFromSurface(vid.renderer, tmp);
 		SDL_SetTextureAlphaMod(vid.effect, opacity);
 		if (vid.effect_image) SDL_FreeSurface(vid.effect_image);
-		vid.effect_image = tmp; // kept for PLAT_captureScreen
-		SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
-		SDL_SetSurfaceAlphaMod(tmp, opacity);
+		// kept for PLAT_captureScreen, in the one format its own blend reads
+		SDL_Surface* argb = tmp->format->format==SDL_PIXELFORMAT_ARGB8888 ? tmp : SDL_ConvertSurfaceFormat(tmp, SDL_PIXELFORMAT_ARGB8888, 0);
+		if (argb!=tmp) { SDL_FreeSurface(tmp); tmp = argb; }
+		vid.effect_image = tmp;
+		vid.effect_opacity = opacity;
+		if (tmp) {
+			SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
+			SDL_SetSurfaceAlphaMod(tmp, opacity);
+		}
 		effect.live_type = effect.type;
 	}
 	}
@@ -827,6 +835,32 @@ static void fitBorder(SDL_Rect* game) {
 // the last game frame as it was on screen (border, scaling, grid or lines), not rotated, for the pause menu and save
 // state pictures. Put together in software from the same pieces the GPU draws (reading the screen back from the GPU
 // turned out unreliable here, and showed whatever popup was up)
+// the effect (ARGB8888, at its opacity) over the 565 picture, the same size: SDL's own blend for these two formats
+// took ~65 ms over the whole screen on the A30 (most of the pause menu's opening); see-through pixels are skipped here
+static void blendEffect(SDL_Surface* effect, const SDL_Rect* src, SDL_Surface* out, const SDL_Rect* dst, int opacity) {
+	int w = MIN(src->w, dst->w), h = MIN(src->h, dst->h);
+	int sx = src->x, sy = src->y, dx = dst->x, dy = dst->y;
+	if (dx<0) { sx -= dx; w += dx; dx = 0; }
+	if (dy<0) { sy -= dy; h += dy; dy = 0; }
+	w = MIN(w, MIN(out->w - dx, effect->w - sx));
+	h = MIN(h, MIN(out->h - dy, effect->h - sy));
+	if (w<=0 || h<=0) return;
+	for (int y=0; y<h; y++) {
+		const uint32_t* e = (const uint32_t*)((const uint8_t*)effect->pixels + (sy+y) * effect->pitch) + sx;
+		uint16_t* d = (uint16_t*)((uint8_t*)out->pixels + (dy+y) * out->pitch) + dx;
+		for (int x=0; x<w; x++) {
+			uint32_t c = e[x];
+			int a = (int)((c>>24) * (uint32_t)opacity + 255) >> 8;
+			if (!a) continue;
+			int dr = d[x]>>11, dg = (d[x]>>5)&63, db = d[x]&31;
+			int er = (c>>19)&31, eg = (c>>10)&63, eb = (c>>3)&31;
+			dr += ((er-dr) * a) >> 8;
+			dg += ((eg-dg) * a) >> 8;
+			db += ((eb-db) * a) >> 8;
+			d[x] = (uint16_t)((dr<<11) | (dg<<5) | db);
+		}
+	}
+}
 SDL_Surface* PLAT_captureScreen(void) {
 	if (!vid.has_frame || !vid.frame_pixels || !vid.frame_src_pixels.w || !vid.frame_src_pixels.h) return NULL;
 	SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, device_width, device_height, 16, SDL_PIXELFORMAT_RGB565);
@@ -842,7 +876,9 @@ SDL_Surface* PLAT_captureScreen(void) {
 	}
 	if (vid.frame_effect && vid.effect_image) {
 		SDL_Rect dst = vid.frame_dst;
-		SDL_BlitScaled(vid.effect_image, &vid.frame_effect_src, out, &dst);
+		if (vid.effect_image->format->format==SDL_PIXELFORMAT_ARGB8888 && dst.w==vid.frame_effect_src.w && dst.h==vid.frame_effect_src.h)
+			blendEffect(vid.effect_image, &vid.frame_effect_src, out, &dst, vid.effect_opacity);
+		else SDL_BlitScaled(vid.effect_image, &vid.frame_effect_src, out, &dst);
 	}
 	return out;
 }
@@ -1196,6 +1232,7 @@ void PLAT_getBatteryStatus(int* is_charging, int* charge) {
 	// a wall charger can show up as ac rather than usb, and the battery says for itself, so any of them counts
 	char charging[16] = {0};
 	getFile("/sys/class/power_supply/battery/status", charging, 16);
+	charging[strcspn(charging, "\r\n")] = '\0'; // (sysfs ends it with a newline)
 	int usb = getInt("/sys/class/power_supply/usb/online");
 	int ac = getInt("/sys/class/power_supply/ac/online");
 	*is_charging = usb || ac || prefixMatch("Charging", charging) || prefixMatch("Full", charging);
@@ -1407,43 +1444,6 @@ void PLAT_setCPUFreq(int mhz) {
 	setCPUFreqAsync(mhz, 2);
 }
 
-// a mixer switch's value (value -1), or set to value: -1 when it can't be
-static int mixerSwitch(const char* name, int value) {
-	int fd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
-	if (fd<0) return -1;
-	struct snd_ctl_elem_value v;
-	memset(&v, 0, sizeof(v));
-	v.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-	snprintf((char*)v.id.name, sizeof(v.id.name), "%s", name);
-	int result = -1;
-	if (value<0) {
-		if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &v)>=0) result = v.value.integer.value[0];
-	}
-	else {
-		v.value.integer.value[0] = value;
-		if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &v)>=0) result = value;
-	}
-	close(fd);
-	return result;
-}
-// asleep the speaker's amplifier is switched off: muted, it still draws power. Put back as it was on waking, unless
-// headphones went in meanwhile (the codec keeps the speaker off for them)
-#define SPEAKER_SWITCH "External Speaker Switch"
-static int speaker_was = -1;
-static void speakerSleep(int asleep) {
-	if (asleep) {
-		speaker_was = mixerSwitch(SPEAKER_SWITCH, -1);
-		if (speaker_was>0) mixerSwitch(SPEAKER_SWITCH, 0);
-		LOG_info("sleep: speaker amp was %i\n", speaker_was);
-	}
-	else if (speaker_was>0) {
-		int headphones = getInt("/sys/class/switch/h2w/state")>0; // (0 where there's no such file)
-		if (!headphones) mixerSwitch(SPEAKER_SWITCH, 1);
-		LOG_info("sleep: speaker amp %s\n", headphones ? "left off (headphones)" : "back on");
-		speaker_was = -1;
-	}
-}
-
 // sleep: the screen and sound are off and all that runs is a check of the buttons a few times a second, so one core
 // at a crawl does. After a minute asleep wifi goes too (it's the biggest draw left), and comes back when woken
 #define ASLEEP_PATH "/tmp/minui_asleep" // launch.sh's background loop checks in less often while it's there
@@ -1452,6 +1452,7 @@ static int wifi_slept = 0;
 #define BATTERY_MV_PATH "/sys/class/power_supply/battery/voltage_now" // microvolts
 #define BATTERY_PERCENT_PATH "/sys/class/power_supply/battery/capacity" // the power chip's own count, steadier than the voltage
 static time_t slept_at = 0; // (wall time: SDL's clock stops while suspended)
+static int slept_percent = 0;
 static void* wifiUpThread(void* arg) {
 	(void)arg;
 	system("wifi.sh up >/dev/null 2>&1");
@@ -1473,10 +1474,10 @@ void PLAT_powerSave(int state) {
 		pthread_mutex_unlock(&cpu_lock);
 		LOG_info("sleep: cpu %s\n", cpu_lowered ? "at its slowest, low voltage" : "at 240 MHz (the kernel didn't take its slowest)");
 		Stick_pause(1);
-		speakerSleep(1);
 		touch(ASLEEP_PATH);
 		// the battery's voltage going in and coming out: over a long sleep, how fast it drains (it has no current reading)
 		slept_at = time(NULL);
+		slept_percent = getInt(BATTERY_PERCENT_PATH);
 		LOG_info("sleep: battery %i mV, %i%%%s\n", getInt(BATTERY_MV_PATH) / 1000, getInt(BATTERY_PERCENT_PATH), onCharger() ? " (on a charger: not a measure of drain)" : "");
 	}
 	else if (state==POWER_ASLEEP_LONG) {
@@ -1493,9 +1494,12 @@ void PLAT_powerSave(int state) {
 		int freq = cpu_freq_now, cores = cpu_cores_now;
 		pthread_mutex_unlock(&cpu_lock);
 		setCPUFreqAsync(freq, cores);
-		LOG_info("sleep: battery %i mV, %i%% after %li s asleep%s\n", getInt(BATTERY_MV_PATH) / 1000, getInt(BATTERY_PERCENT_PATH), (long)(time(NULL) - slept_at), onCharger() ? " (on a charger)" : "");
+		long slept_s = (long)(time(NULL) - slept_at);
+		int percent = getInt(BATTERY_PERCENT_PATH);
+		char rate[48] = "";
+		if (slept_s>=3600 && !onCharger()) snprintf(rate, sizeof(rate), ", %.1f%% an hour", (slept_percent - percent) * 3600.0 / slept_s); // (a long one only: the count moves in whole percents)
+		LOG_info("sleep: battery %i mV, %i%% after %li s asleep%s%s\n", getInt(BATTERY_MV_PATH) / 1000, percent, slept_s, rate, onCharger() ? " (on a charger)" : "");
 		Stick_pause(0);
-		speakerSleep(0);
 		unlink(ASLEEP_PATH);
 		if (wifi_slept) {
 			wifi_slept = 0;

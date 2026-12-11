@@ -14,6 +14,7 @@ int BGM_countSongs(void); // in BGM_PATH, looked at once
 
 void BGM_start(void); // when it's on and there are songs, fades in
 void BGM_pause(void); // fades out without waiting, BGM_start picks up where it left off (the pause menu)
+void BGM_stop(void); // starts the fade out without waiting for it (BGM_quit then waits out what's left)
 void BGM_quit(void); // fades out quickly and stops, before the audio device closes
 
 #endif

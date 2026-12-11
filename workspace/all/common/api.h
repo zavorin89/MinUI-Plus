@@ -260,8 +260,11 @@ uint64_t SND_waitedUs(void); // microseconds SND_batchSamples has spent waiting 
 void SND_setRate(double sample_rate); // the core's rate changed while it runs (an N64 game sets its own)
 void SND_setBufferFrames(int frames); // how many video frames of sound the ring holds
 int SND_queuedFrames(void); // video frames of sound waiting to play
+int SND_bufferPercent(void); // 0-100: how full the sound buffer is
 int SND_takeUnderruns(void); // times the ring ran dry since the last call
 void SND_quit(void);
+void SND_leave(void); // stops the sound, leaving the device for the exit to close (see minarch's end)
+int SND_leftOpen(void);
 
 // short synthesized sounds, mixed into the game's audio when it's playing or on their own device otherwise
 enum {

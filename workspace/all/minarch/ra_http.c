@@ -173,7 +173,9 @@ int HTTP_request(const char* url, const char* post_data, const char* content_typ
 
 	int fd = openSocket(host, 443);
 	if (fd<0) {
-		fprintf(stderr, "RetroAchievements: can't reach %s (no network?)\n", host);
+		static int said = 0; // (once: offline, every request that follows fails the same way)
+		if (!said) fprintf(stderr, "RetroAchievements: can't reach %s (no network?)\n", host);
+		said = 1;
 		return 0;
 	}
 
