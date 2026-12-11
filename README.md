@@ -68,6 +68,10 @@ were taken by the A30 itself, bezel and LCD grid included.
 
 ## What's new in v1.3
 
+**v1.3.3:** a pause menu that opens twice as fast with a screen effect on, quicker quitting, frameskip for mGBA and
+the arcade cores, a message for games that can't be opened, and headphones that no longer sound garbled after sleep.
+See CHANGES.txt.
+
 **v1.3.2:** faster wake and a real low-power suspend, a Wi-Fi chip that powers down when it's off and joins any
 saved network by itself, a new Play Time list (top 20 with art and stats), a tap of MENU on a game for its options,
 headings that match across Settings, Tools and the game options, smoother scrolling text, and DS saves carried over from
