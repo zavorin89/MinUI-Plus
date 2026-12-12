@@ -1,4 +1,4 @@
-# MinUI+ v1.3.3 — changes since launch
+# MinUI+ v1.3.4 — changes since launch
 
 For the Miyoo A30. This ZIP is a complete release, suitable for manual download from a mirror.
 
@@ -9,7 +9,14 @@ or bezels from your backup. The updater's Shut Down prompt requires you to turn 
 
 From v1.1 the built-in updater checks GitLab. Devices on v1.07 or older look for updates on GitHub, where every release is published too.
 
-This is a consolidated comparison with v1.0.0, rather than a list of every intermediate hotfix. This v1.3.3 package includes all changes below. The newest changes come first, then v1.0.1–v1.0.5, then v1.06.
+This is a consolidated comparison with v1.0.0, rather than a list of every intermediate hotfix. This v1.3.4 package includes all changes below. The newest changes come first, then v1.0.1–v1.0.5, then v1.06.
+
+## New in v1.3.4
+
+### Fixes
+
+- Box Art works again. The libretro art server it downloads from has been empty since late November, so every download failed. When that server has nothing, Box Art now uses libretro's own copy of the same art on GitHub.
+- If a system's art list can't be downloaded, its games are no longer remembered as having no match and skipped for two weeks. Games already marked that way are looked for again.
 
 ## New in v1.3.3
 

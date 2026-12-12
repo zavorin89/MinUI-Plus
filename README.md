@@ -68,6 +68,9 @@ were taken by the A30 itself, bezel and LCD grid included.
 
 ## What's new in v1.3
 
+**v1.3.4:** Box Art works again: it falls back to libretro's GitHub copy of its art library while libretro's own server
+is empty. See CHANGES.txt.
+
 **v1.3.3:** a pause menu that opens twice as fast with a screen effect on, quicker quitting, frameskip for mGBA and
 the arcade cores, a message for games that can't be opened, and headphones that no longer sound garbled after sleep.
 See CHANGES.txt.

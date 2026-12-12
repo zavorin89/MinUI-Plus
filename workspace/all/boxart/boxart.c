@@ -25,9 +25,13 @@
 #define ART_WIDTH 250
 #define USER_AGENT "MinUI/" PLATFORM " box art"
 #define THUMBS_URL "https://thumbnails.libretro.com/"
+// the same library on libretro's GitHub, one repo a system, for when its own server is down (it was empty from late November 2026)
+#define GITHUB_LIST_URL "https://api.github.com/repos/libretro-thumbnails/%s/git/trees/HEAD:Named_Boxarts"
+#define GITHUB_ART_URL "https://raw.githubusercontent.com/libretro-thumbnails/%s/HEAD/Named_Boxarts/%s"
 #define LIST_DIR SHARED_USERDATA_PATH "/.boxart" // each system's list of available art, so it's fetched once
 #define LIST_MAX_AGE (14*24*60*60)
-#define NO_MATCH_PATH LIST_DIR "/no-match.txt" // games the library had nothing for, so finding missing art skips them for a while
+#define OLD_NO_MATCH_PATH LIST_DIR "/no-match.txt" // before v1.3.4: could hold games whose list just couldn't be downloaded
+#define NO_MATCH_PATH LIST_DIR "/no-match-2.txt" // games the library had nothing for, so finding missing art skips them for a while
 #define SIZES_PATH LIST_DIR "/sizes.txt" // each art folder's count of art to resize, kept until the folder changes
 #define LOG_PATH USERDATA_PATH "/logs/box-art.txt"
 #define MAX_GAMES 4096
@@ -419,6 +423,74 @@ typedef struct ArtList {
 	int count;
 } ArtList;
 
+static int use_github = 0; // set once GitHub has what libretro's server didn't, so the rest of the run goes straight there
+static void githubRepo(const char* system, char* repo) { // "Sega - 32X" is Sega_-_32X
+	snprintf(repo, MAX_PATH, "%s", system);
+	for (char* c=repo; *c; c++) if (*c==' ') *c = '_';
+}
+static int httpGet(const char* url, HTTP_Response* response) {
+	if (HTTP_request(url, NULL, NULL, USER_AGENT, RA_CA_PATH, response) && response->status==200) return 1;
+	if (response->body) HTTP_freeResponse(response);
+	return 0;
+}
+
+// writes the names of the art in a reply to the card, url encoded, one a line: the links of libretro's page, or the
+// paths of GitHub's JSON. A reply with none in it is no list: the one on the card (if any) stays
+static int saveArtList(char* body, int github, const char* cache_path) {
+	char tmp_path[MAX_PATH];
+	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", cache_path);
+	FILE* file = fopen(tmp_path, "w");
+	if (!file) return 0;
+	const char* before = github ? "\"path\":\"" : "href=\"";
+	int count = 0;
+	char* p = body;
+	while ((p = strstr(p, before))) {
+		p += strlen(before);
+		char* end = strchr(p, '"');
+		if (!end) break;
+		int len = end - p;
+		if (len>4 && len<MAX_PATH && !strncmp(end-4, ".png", 4)) {
+			char name[MAX_PATH];
+			snprintf(name, sizeof(name), "%.*s", len, p);
+			if (github) {
+				char encoded[MAX_PATH];
+				urlEncode(name, encoded);
+				fprintf(file, "%s\n", encoded);
+			}
+			else fprintf(file, "%s\n", name);
+			count += 1;
+		}
+		p = end;
+	}
+	int ok = count && !ferror(file);
+	if (fclose(file)!=0) ok = 0;
+	if (ok && rename(tmp_path, cache_path)==0) return 1;
+	unlink(tmp_path);
+	return 0;
+}
+static int downloadArtList(const char* system, const char* cache_path) {
+	char name[MAX_PATH], url[MAX_PATH*2];
+	HTTP_Response response = {0};
+	int ok = 0;
+	if (!use_github) {
+		urlEncode(system, name);
+		snprintf(url, sizeof(url), THUMBS_URL "%s/Named_Boxarts/", name);
+		if (httpGet(url, &response)) {
+			ok = saveArtList(response.body, 0, cache_path);
+			HTTP_freeResponse(&response);
+		}
+		if (ok) return 1;
+	}
+	githubRepo(system, name);
+	snprintf(url, sizeof(url), GITHUB_LIST_URL, name);
+	if (httpGet(url, &response)) {
+		ok = saveArtList(response.body, 1, cache_path);
+		HTTP_freeResponse(&response);
+	}
+	if (ok) use_github = 1;
+	return ok;
+}
+
 // the library's list of art for a system: from the card when it's recent, otherwise fetched (and kept)
 static int loadArtList(const char* system, ArtList* list) {
 	list->items = NULL;
@@ -430,29 +502,7 @@ static int loadArtList(const char* system, ArtList* list) {
 	struct stat st;
 	int fresh = stat(cache_path, &st)==0 && time(NULL)-st.st_mtime<LIST_MAX_AGE;
 	if (!fresh) {
-		char encoded[MAX_PATH], url[MAX_PATH*2];
-		urlEncode(system, encoded);
-		sprintf(url, THUMBS_URL "%s/Named_Boxarts/", encoded);
-		HTTP_Response response = {0};
-		if (HTTP_request(url, NULL, NULL, USER_AGENT, RA_CA_PATH, &response) && response.status==200) {
-			FILE* file = fopen(cache_path, "w");
-			if (file) {
-				char* p = response.body;
-				while ((p = strstr(p, "href=\""))) {
-					p += 6;
-					char* end = strchr(p, '"');
-					if (!end) break;
-					if (end-p>4 && !strncmp(end-4, ".png", 4)) fprintf(file, "%.*s\n", (int)(end-p), p);
-					p = end;
-				}
-				fclose(file);
-			}
-			HTTP_freeResponse(&response);
-		}
-		else {
-			if (response.body) HTTP_freeResponse(&response);
-			if (!exists(cache_path)) return 0; // an old list beats none
-		}
+		if (!downloadArtList(system, cache_path) && !exists(cache_path)) return 0; // an old list beats none
 	}
 
 	FILE* file = fopen(cache_path, "r");
@@ -573,6 +623,7 @@ static int collectGames(Game* games, int missing_only) {
 typedef struct NoMatch { char* path; time_t at; } NoMatch;
 static int byPath(const void* a, const void* b) { return strcmp(((NoMatch*)a)->path, ((NoMatch*)b)->path); }
 static int markNoMatch(Game* games, int count) {
+	unlink(OLD_NO_MATCH_PATH);
 	FILE* file = fopen(NO_MATCH_PATH, "r");
 	if (!file) return 0;
 	int capacity = 256, total = 0;
@@ -638,15 +689,39 @@ static int collectMissing(Game* games, int* known) {
 
 // one piece of art from the library, decoded, or NULL (url, when given, gets the address tried)
 static SDL_Surface* downloadArt(const char* system, const char* href, char* url_out) {
-	char system_encoded[MAX_PATH], url[MAX_PATH*3];
-	urlEncode(system, system_encoded);
-	snprintf(url, sizeof(url), THUMBS_URL "%s/Named_Boxarts/%s", system_encoded, href);
-	if (url_out) snprintf(url_out, MAX_PATH, "%s", url);
+	char name[MAX_PATH], url[MAX_PATH*3];
 	HTTP_Response response = {0};
 	SDL_Surface* image = NULL;
-	if (HTTP_request(url, NULL, NULL, USER_AGENT, RA_CA_PATH, &response)) {
-		if (response.status==200) image = IMG_Load_RW(SDL_RWFromConstMem(response.body, response.body_length), 1);
+	if (!use_github) {
+		urlEncode(system, name);
+		snprintf(url, sizeof(url), THUMBS_URL "%s/Named_Boxarts/%s", name, href);
+		if (url_out) snprintf(url_out, MAX_PATH, "%s", url);
+		if (httpGet(url, &response)) {
+			image = IMG_Load_RW(SDL_RWFromConstMem(response.body, response.body_length), 1);
+			HTTP_freeResponse(&response);
+		}
+		if (image) return image;
+	}
+	githubRepo(system, name);
+	char file[MAX_PATH];
+	snprintf(file, sizeof(file), "%s", href);
+	for (int hop=0; hop<4 && !image; hop++) {
+		snprintf(url, sizeof(url), GITHUB_ART_URL, name, file);
+		if (url_out) snprintf(url_out, MAX_PATH, "%s", url);
+		if (!httpGet(url, &response)) break;
+		char target[MAX_PATH] = "";
+		if (response.body_length<MAX_PATH) { // a link to another game's art: GitHub sends the name it points to
+			snprintf(target, sizeof(target), "%s", (char*)response.body);
+			trimTrailingNewlines(target);
+		}
+		else image = IMG_Load_RW(SDL_RWFromConstMem(response.body, response.body_length), 1);
 		HTTP_freeResponse(&response);
+		if (image) use_github = 1;
+		else if (!suffixMatch(".png", target)) break;
+		else {
+			char* slash = strrchr(target, '/');
+			urlEncode(slash ? slash+1 : target, file);
+		}
 	}
 	return image;
 }
@@ -982,6 +1057,11 @@ static void findMissing(int replace) {
 			list_system = game->system;
 			showProgress("Finding box art", done-1, to_find, "Getting this system's art list...", 1);
 			if (!loadArtList(game->system, &list)) ART_LOG("couldn't get the art list for %s\n", game->system);
+		}
+		if (!list.count) { // (not "no match": that would skip the game for the next two weeks)
+			failed += 1;
+			addMissed(&missed, game, "Couldn't get the art list");
+			continue;
 		}
 		char href[MAX_PATH];
 		int result = fetchArt(game, &list, href);
